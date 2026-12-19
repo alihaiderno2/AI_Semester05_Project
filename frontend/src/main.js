@@ -274,7 +274,7 @@ function renderHud({
     ${probsHtml}
     <div style="margin-top:10px; padding-top:8px; border-top:1px solid rgba(148,163,184,0.14); display:flex; justify-content:space-between; align-items:center; font-size:11.5px; color:#94a3b8;">
       <span>${metaText}</span>
-      <span style="opacity:0.85;">[R] Reset</span>
+      <span style="opacity:0.85;">[C] Calibrate · [R] Reset</span>
     </div>
   `;
 }
@@ -329,6 +329,19 @@ function updateLandmarks(landmarks3d) {
   }
 
   positionAttr.needsUpdate = true;
+
+  // Anchor gaze arrow cleanly between the eyes (#33 and #263) pointing +Z
+  const eyeLx = arr[33 * 3];
+  const eyeLy = arr[33 * 3 + 1];
+  const eyeLz = arr[33 * 3 + 2];
+  const eyeRx = arr[263 * 3];
+  const eyeRy = arr[263 * 3 + 1];
+  const eyeRz = arr[263 * 3 + 2];
+  headArrow.position.set(
+    (eyeLx + eyeRx) * 0.5,
+    (eyeLy + eyeRy) * 0.5,
+    Math.max(eyeLz, eyeRz) + 0.08
+  );
 }
 
 // --- 5. Helper: Apply Head Pose, Score & State Color ---
@@ -391,6 +404,13 @@ function applyTelemetry(data) {
     data.pose_matrix.every(Number.isFinite)
   ) {
     _poseMatrix.fromArray(data.pose_matrix);
+    // Convert OpenCV camera basis (+Y down, +Z forward) to Three.js (+Y up, +Z toward camera)
+    // via S * R * S where S = diag(1, -1, -1) for live solvePnP/FaceTracker matrices.
+    const el = _poseMatrix.elements;
+    el[1] = -el[1];
+    el[2] = -el[2];
+    el[4] = -el[4];
+    el[8] = -el[8];
     _targetQuat.setFromRotationMatrix(_poseMatrix);
   } else if (data.head_euler_deg && typeof data.head_euler_deg === "object") {
     const euler = data.head_euler_deg;
@@ -480,6 +500,10 @@ connectTelemetry();
 window.addEventListener("keydown", (e) => {
   if (e.key === "r" || e.key === "R") {
     resetCameraRequested = true;
+  } else if (e.key === "c" || e.key === "C") {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ action: "calibrate" }));
+    }
   }
 });
 

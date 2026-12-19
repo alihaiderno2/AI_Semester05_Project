@@ -1,14 +1,15 @@
-"""Live FastAPI + WebSocket telemetry server wiring FaceTracker and FocusClassifier."""
+"""Live FastAPI + WebSocket telemetry server with FaceMesh+solvePnP and real reasoning."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional, Union
 
 import cv2
 import numpy as np
@@ -16,17 +17,22 @@ import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
+from backend.reasoning.fol_rules import FOLRuleEngine
+from backend.reasoning.markov_smoother import MarkovSmoother
+from backend.vision.calibrator import NeutralCalibrator
 from backend.vision.face_tracker import FaceTracker
+from backend.vision.facemesh_tracker import FaceMeshTracker
 from backend.vision.focus_classifier import FocusClassifier, ModelType
 from shared.schemas import (
     CLASS_LABELS,
-    FlickerComparison,
-    FOLAlertEvent,
+    FOLRuleEngineProtocol,
+    StateSmootherProtocol,
     TelemetryPayload,
 )
 
-CONFIDENCE_THRESHOLD = 0.70
-DROWSY_ALERT_SEC = 3.0
+TrackerType = Literal["facemesh", "landmarker"]
+PipelineMode = Literal["hybrid", "ml"]
+AnyTracker = Union[FaceMeshTracker, FaceTracker]
 
 
 def _env_source() -> str:
@@ -38,124 +44,21 @@ def _env_model() -> ModelType:
     return "xgb" if val == "xgb" else "rf"
 
 
+def _env_tracker() -> TrackerType:
+    val = os.environ.get("LIVE_TRACKER", "facemesh").lower()
+    return "landmarker" if val == "landmarker" else "facemesh"
+
+
+def _env_mode() -> PipelineMode:
+    val = os.environ.get("LIVE_MODE", "hybrid").lower()
+    return "ml" if val == "ml" else "hybrid"
+
+
 def _env_fps() -> float:
     try:
         return max(1.0, float(os.environ.get("LIVE_FPS", "15.0")))
     except ValueError:
         return 15.0
-
-
-# TODO(M2): swap with Member 3's MarkovSmoother & FOLRuleEngine once merged.
-class BaselineGateSmoother:
-    """Temporary 70% confidence-gate smoother matching StateSmootherProtocol."""
-
-    def __init__(self, threshold: float = CONFIDENCE_THRESHOLD) -> None:
-        self._threshold = threshold
-        self._prev_raw_state: int | None = None
-        self._prev_gated_state: int = 0
-        self._raw_switches = 0
-        self._gate70_switches = 0
-
-    def update(
-        self, raw_probs: list[float] | None, face_detected: bool
-    ) -> tuple[int, list[float]]:
-        if not face_detected or raw_probs is None:
-            raw_state = 5
-            if self._prev_raw_state is not None and raw_state != self._prev_raw_state:
-                self._raw_switches += 1
-            if self._prev_raw_state is not None and 5 != self._prev_gated_state:
-                self._gate70_switches += 1
-            self._prev_raw_state = raw_state
-            self._prev_gated_state = 5
-            return 5, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-
-        probs_6 = [float(np.clip(p, 0.0, 1.0)) for p in raw_probs[:6]]
-        while len(probs_6) < 6:
-            probs_6.append(0.0)
-
-        raw_state = int(np.argmax(probs_6))
-        max_prob = max(probs_6)
-
-        if self._prev_raw_state is not None and raw_state != self._prev_raw_state:
-            self._raw_switches += 1
-
-        if max_prob >= self._threshold:
-            gated_state = raw_state
-        elif self._prev_gated_state == 5:
-            gated_state = raw_state
-        else:
-            gated_state = self._prev_gated_state
-
-        if self._prev_raw_state is not None and gated_state != self._prev_gated_state:
-            self._gate70_switches += 1
-
-        self._prev_raw_state = raw_state
-        self._prev_gated_state = gated_state
-        return gated_state, probs_6
-
-    def get_flicker_stats(self) -> FlickerComparison:
-        return FlickerComparison(
-            raw_switches=self._raw_switches,
-            gate70_switches=self._gate70_switches,
-            markov_switches=self._gate70_switches,
-        )
-
-    def reset(self) -> None:
-        self._prev_raw_state = None
-        self._prev_gated_state = 0
-        self._raw_switches = 0
-        self._gate70_switches = 0
-
-
-class StubFOLRuleEngine:
-    """Temporary FOL rule engine stub matching FOLRuleEngineProtocol."""
-
-    def __init__(self, drowsy_threshold_sec: float = DROWSY_ALERT_SEC) -> None:
-        self._drowsy_threshold_sec = drowsy_threshold_sec
-        self._drowsy_streak_sec = 0.0
-        self._alert_recorded_for_streak = False
-        self._events: list[FOLAlertEvent] = []
-
-    def evaluate(
-        self,
-        smoothed_state: int,
-        blendshapes: dict[str, float],
-        dt: float,
-        session_elapsed_sec: float,
-        rolling_5min_focus_pct: float,
-    ) -> tuple[list[str], bool]:
-        if smoothed_state == 5:
-            self._drowsy_streak_sec = 0.0
-            self._alert_recorded_for_streak = False
-            return [], True
-
-        if smoothed_state == 4:
-            self._drowsy_streak_sec += max(0.0, dt)
-            if self._drowsy_streak_sec >= self._drowsy_threshold_sec:
-                if not self._alert_recorded_for_streak:
-                    self._events.append(
-                        FOLAlertEvent(
-                            minute=round(session_elapsed_sec / 60.0, 2),
-                            rule="R1_SUSTAINED_DROWSINESS",
-                            duration_sec=round(self._drowsy_streak_sec, 2),
-                            focus_window_pct=round(rolling_5min_focus_pct, 2),
-                        )
-                    )
-                    self._alert_recorded_for_streak = True
-                return ["R1_SUSTAINED_DROWSINESS"], False
-        else:
-            self._drowsy_streak_sec = 0.0
-            self._alert_recorded_for_streak = False
-
-        return [], False
-
-    def get_triggered_events(self) -> list[FOLAlertEvent]:
-        return list(self._events)
-
-    def reset(self) -> None:
-        self._drowsy_streak_sec = 0.0
-        self._alert_recorded_for_streak = False
-        self._events.clear()
 
 
 @dataclass
@@ -187,24 +90,28 @@ def to_display_landmarks(landmarks_478: np.ndarray) -> list[list[float]]:
     if dist > 1e-8:
         coords /= dist
 
-    # Flip MediaPipe +Y (down) -> Three.js +Y (up) and -Z (toward camera) -> +Z.
     coords[:, 1] *= -1.0
     coords[:, 2] *= -1.0
     coords[4] = np.array([0.0, 0.0, 0.0], dtype=np.float64)
 
-    return [[round(float(x), 5), round(float(y), 5), round(float(z), 5)] for x, y, z in coords]
+    return [
+        [round(float(x), 5), round(float(y), 5), round(float(z), 5)]
+        for x, y, z in coords
+    ]
 
 
 def process_frame_bgr(
     frame_bgr: np.ndarray,
     ts_ms: int,
-    tracker: FaceTracker,
+    tracker: AnyTracker,
     classifier: FocusClassifier,
-    smoother: BaselineGateSmoother,
-    fol: StubFOLRuleEngine,
+    smoother: StateSmootherProtocol,
+    fol: FOLRuleEngineProtocol,
     dt: float,
     state_tracker: SessionTimingState,
     fps_override: float | None = None,
+    calibrator: NeutralCalibrator | None = None,
+    mode: PipelineMode = "hybrid",
 ) -> TelemetryPayload:
     """Process one BGR frame into a validated TelemetryPayload."""
     safe_dt = max(0.0, float(dt))
@@ -213,9 +120,25 @@ def process_frame_bgr(
 
     face_res = tracker.process_rgb(rgb, ts_ms)
     _, raw_probs_6 = classifier.predict_frame(face_res.landmarks_478)
-    smoothed_state, smoothed_probs = smoother.update(raw_probs_6, face_res.face_detected)
 
+    if mode == "hybrid" and calibrator is not None:
+        cal_res = calibrator.update(
+            landmarks_478=face_res.landmarks_478 if face_res.face_detected else None,
+            euler=face_res.head_euler_deg,
+            blendshapes=face_res.blendshapes,
+            dt=safe_dt,
+        )
+        obs_probs = (
+            calibrator.apply_hybrid_bias(raw_probs_6, cal_res)
+            if face_res.face_detected
+            else raw_probs_6
+        )
+    else:
+        obs_probs = raw_probs_6
+
+    smoothed_state, smoothed_probs = smoother.update(obs_probs, face_res.face_detected)
     state_label = CLASS_LABELS[smoothed_state]
+
     state_tracker.stats[state_label] += safe_dt
     state_tracker.session_elapsed_sec += safe_dt
     if smoothed_state != 5:
@@ -275,7 +198,7 @@ def process_frame_bgr(
     )
 
 
-def _open_capture(source: str) -> tuple[cv2.VideoCapture, bool]:
+def _open_capture(source: str, width: int, height: int) -> tuple[cv2.VideoCapture, bool]:
     """Open webcam index (trying CAP_DSHOW on Windows) or video file."""
     if source.isdigit():
         idx = int(source)
@@ -283,6 +206,9 @@ def _open_capture(source: str) -> tuple[cv2.VideoCapture, bool]:
         if not cap.isOpened():
             cap.release()
             cap = cv2.VideoCapture(idx)
+        if cap.isOpened():
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         return cap, False
 
     video_path = Path(source)
@@ -291,13 +217,24 @@ def _open_capture(source: str) -> tuple[cv2.VideoCapture, bool]:
     return cv2.VideoCapture(str(video_path)), True
 
 
+def _create_tracker(tracker_type: TrackerType) -> AnyTracker:
+    if tracker_type == "landmarker":
+        return FaceTracker()
+    return FaceMeshTracker()
+
+
 class LiveRuntimeConfig:
     """Mutable runtime settings for CLI and uvicorn execution."""
 
     source: str = _env_source()
     model: ModelType = _env_model()
+    tracker: TrackerType = _env_tracker()
+    mode: PipelineMode = _env_mode()
     fps: float = _env_fps()
+    width: int = 640
+    height: int = 480
     is_streaming: bool = False
+    calibrator: NeutralCalibrator = NeutralCalibrator()
 
 
 RUNTIME = LiveRuntimeConfig()
@@ -318,16 +255,42 @@ def health() -> dict[str, object]:
     """Health check endpoint."""
     return {
         "status": "ok",
-        "mode": "live",
+        "mode": RUNTIME.mode,
+        "tracker": RUNTIME.tracker,
         "source": RUNTIME.source,
         "model": RUNTIME.model,
         "streaming": RUNTIME.is_streaming,
+        "calibrated": RUNTIME.calibrator.calibrated,
     }
+
+
+@app.post("/calibrate")
+def trigger_calibrate() -> dict[str, str]:
+    """Trigger neutral baseline recalibration."""
+    RUNTIME.calibrator.reset()
+    return {"status": "calibrating"}
+
+
+async def _ws_command_listener(websocket: WebSocket) -> None:
+    """Listen for incoming WebSocket JSON commands (e.g., {"action": "calibrate"})."""
+    try:
+        while True:
+            raw_msg = await websocket.receive_text()
+            try:
+                msg = json.loads(raw_msg)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and msg.get("action") == "calibrate":
+                RUNTIME.calibrator.reset()
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        return
 
 
 @app.websocket("/ws/telemetry")
 async def websocket_telemetry(websocket: WebSocket) -> None:
-    """Stream live FaceTracker + FocusClassifier telemetry over WebSocket."""
+    """Stream live telemetry over WebSocket with concurrent command handling."""
     if _STREAM_LOCK.locked():
         await websocket.close(code=1013, reason="Camera stream already active")
         return
@@ -335,19 +298,25 @@ async def websocket_telemetry(websocket: WebSocket) -> None:
     await websocket.accept()
     async with _STREAM_LOCK:
         cap: Optional[cv2.VideoCapture] = None
-        tracker: Optional[FaceTracker] = None
+        tracker: Optional[AnyTracker] = None
+        listener_task: Optional[asyncio.Task[None]] = None
         RUNTIME.is_streaming = True
+        RUNTIME.calibrator.reset()
         try:
-            cap, is_video_file = await asyncio.to_thread(_open_capture, RUNTIME.source)
+            cap, is_video_file = await asyncio.to_thread(
+                _open_capture, RUNTIME.source, RUNTIME.width, RUNTIME.height
+            )
             if not cap.isOpened():
                 await websocket.close(code=1011, reason="Unable to open video source")
                 return
 
-            tracker = await asyncio.to_thread(FaceTracker)
+            tracker = await asyncio.to_thread(_create_tracker, RUNTIME.tracker)
             classifier = await asyncio.to_thread(FocusClassifier, RUNTIME.model)
-            smoother = BaselineGateSmoother()
-            fol = StubFOLRuleEngine()
+            smoother = MarkovSmoother()
+            fol = FOLRuleEngine()
             timing = SessionTimingState()
+
+            listener_task = asyncio.create_task(_ws_command_listener(websocket))
 
             target_interval = 1.0 / max(1.0, RUNTIME.fps)
             last_t = time.monotonic()
@@ -382,6 +351,8 @@ async def websocket_telemetry(websocket: WebSocket) -> None:
                         fol=fol,
                         dt=dt,
                         state_tracker=timing,
+                        calibrator=RUNTIME.calibrator,
+                        mode=RUNTIME.mode,
                     )
 
                 payload = await asyncio.to_thread(_step)
@@ -401,6 +372,8 @@ async def websocket_telemetry(websocket: WebSocket) -> None:
             return
         finally:
             RUNTIME.is_streaming = False
+            if listener_task is not None:
+                listener_task.cancel()
             if tracker is not None:
                 tracker.close()
             if cap is not None:
@@ -424,10 +397,34 @@ def _parse_args() -> argparse.Namespace:
         help="Focus classifier model ('rf' or 'xgb').",
     )
     parser.add_argument(
+        "--tracker",
+        choices=("facemesh", "landmarker"),
+        default=_env_tracker(),
+        help="Landmark extractor ('facemesh' default or 'landmarker').",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("hybrid", "ml"),
+        default=_env_mode(),
+        help="Reasoning mode ('hybrid' with neutral calibration or pure 'ml').",
+    )
+    parser.add_argument(
         "--fps",
         type=float,
         default=_env_fps(),
         help="Target streaming FPS (default: 15.0).",
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=640,
+        help="Webcam capture width (default: 640).",
+    )
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=480,
+        help="Webcam capture height (default: 480).",
     )
     parser.add_argument(
         "--port",
@@ -442,5 +439,9 @@ if __name__ == "__main__":
     args = _parse_args()
     RUNTIME.source = args.source
     RUNTIME.model = args.model
+    RUNTIME.tracker = args.tracker
+    RUNTIME.mode = args.mode
     RUNTIME.fps = max(1.0, args.fps)
+    RUNTIME.width = max(160, args.width)
+    RUNTIME.height = max(120, args.height)
     uvicorn.run("backend.main:app", host="0.0.0.0", port=args.port, reload=False)
