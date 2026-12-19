@@ -61,7 +61,7 @@ class FaceTracker:
                 f"MediaPipe FaceLandmarker model bundle not found: {resolved_path}"
             )
 
-        base_options = mp.tasks.BaseOptions(model_asset_path=str(resolved_path))
+        base_options = mp.tasks.BaseOptions(model_asset_buffer=resolved_path.read_bytes())
         options = mp.tasks.vision.FaceLandmarkerOptions(
             base_options=base_options,
             running_mode=mp.tasks.vision.RunningMode.VIDEO,
