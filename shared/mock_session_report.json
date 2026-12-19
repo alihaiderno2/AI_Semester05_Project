@@ -1,0 +1,73 @@
+{
+  "session_id": "sess-mock-20261219-001",
+  "model_used": "rf",
+  "started_at": "2026-12-19T15:00:00+05:00",
+  "ended_at": "2026-12-19T15:30:00+05:00",
+  "total_duration_sec": 1800.0,
+  "productivity_score": 79.41,
+  "class_durations_sec": {
+    "Focused": 1350.0,
+    "Head Turned": 120.0,
+    "Looking Down": 100.0,
+    "Eyes Distracted": 80.0,
+    "Drowsy": 50.0,
+    "Not Present": 100.0
+  },
+  "flicker_comparison": {
+    "raw_switches": 64,
+    "gate70_switches": 28,
+    "markov_switches": 9
+  },
+  "fol_alerts_triggered": [
+    {
+      "minute": 8.4,
+      "rule": "R2_PROLONGED_LOOKING_DOWN",
+      "duration_sec": 14.5,
+      "focus_window_pct": null
+    },
+    {
+      "minute": 17.2,
+      "rule": "R3_USER_ABSENT_PAUSE",
+      "duration_sec": 42.0,
+      "focus_window_pct": null
+    },
+    {
+      "minute": 23.6,
+      "rule": "R1_SUSTAINED_DROWSINESS",
+      "duration_sec": 6.2,
+      "focus_window_pct": null
+    }
+  ],
+  "timeline_bins_5min": [
+    {
+      "interval": "00:00-05:00",
+      "focus_pct": 92.0,
+      "dominant_distraction": "Head Turned"
+    },
+    {
+      "interval": "05:00-10:00",
+      "focus_pct": 76.0,
+      "dominant_distraction": "Looking Down"
+    },
+    {
+      "interval": "10:00-15:00",
+      "focus_pct": 85.0,
+      "dominant_distraction": "Eyes Distracted"
+    },
+    {
+      "interval": "15:00-20:00",
+      "focus_pct": 74.0,
+      "dominant_distraction": "Head Turned"
+    },
+    {
+      "interval": "20:00-25:00",
+      "focus_pct": 68.0,
+      "dominant_distraction": "Drowsy"
+    },
+    {
+      "interval": "25:00-30:00",
+      "focus_pct": 81.5,
+      "dominant_distraction": "Looking Down"
+    }
+  ]
+}

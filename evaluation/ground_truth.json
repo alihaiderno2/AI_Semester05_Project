@@ -1,0 +1,38 @@
+[
+  {
+    "start_sec": 0.0,
+    "end_sec": 10.0,
+    "state_id": 0,
+    "state_label": "Focused"
+  },
+  {
+    "start_sec": 10.0,
+    "end_sec": 20.0,
+    "state_id": 1,
+    "state_label": "Head Turned"
+  },
+  {
+    "start_sec": 20.0,
+    "end_sec": 30.0,
+    "state_id": 2,
+    "state_label": "Looking Down"
+  },
+  {
+    "start_sec": 30.0,
+    "end_sec": 40.0,
+    "state_id": 3,
+    "state_label": "Eyes Distracted"
+  },
+  {
+    "start_sec": 40.0,
+    "end_sec": 50.0,
+    "state_id": 4,
+    "state_label": "Drowsy"
+  },
+  {
+    "start_sec": 50.0,
+    "end_sec": 60.0,
+    "state_id": 5,
+    "state_label": "Not Present"
+  }
+]
