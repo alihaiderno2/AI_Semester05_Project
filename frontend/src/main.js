@@ -3,15 +3,24 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
 const WS_URL = "ws://localhost:8000/ws/telemetry";
 
-// Readable class labels for 6-class smoothed_probs array (adjust order if backend differs)
+// Readable class labels matching shared/schemas.py CLASS_LABELS
 const STATE_LABELS = [
   "Focused",
   "Head Turned",
+  "Looking Down",
+  "Eyes Distracted",
   "Drowsy",
-  "Distracted",
-  "Looking Away",
-  "Other",
+  "Not Present",
 ];
+
+const STATE_COLORS = {
+  0: 0x22c55e, // Focused -> Green
+  1: 0xf59e0b, // Head Turned -> Amber
+  2: 0xf59e0b, // Looking Down -> Amber
+  3: 0xf59e0b, // Eyes Distracted -> Amber
+  4: 0xef4444, // Drowsy -> Red
+  5: 0x64748b, // Not Present -> Grey
+};
 
 // --- 1. Three.js Scene, Camera & Renderer ---
 const scene = new THREE.Scene();
@@ -61,17 +70,18 @@ scene.add(grid);
 const faceGroup = new THREE.Group();
 scene.add(faceGroup);
 
-const initialCount = 468;
-const positions = new Float32Array(initialCount * 3);
-for (let i = 0; i < initialCount; i++) {
-  const angle = (i / initialCount) * Math.PI * 2;
-  positions[i * 3] = Math.cos(angle) * 0.4;
-  positions[i * 3 + 1] = Math.sin(angle) * 0.5;
-  positions[i * 3 + 2] = 0;
+const LANDMARK_COUNT = 478;
+const landmarkPositions = new Float32Array(LANDMARK_COUNT * 3);
+for (let i = 0; i < LANDMARK_COUNT; i++) {
+  const angle = (i / LANDMARK_COUNT) * Math.PI * 2;
+  landmarkPositions[i * 3] = Math.cos(angle) * 0.4;
+  landmarkPositions[i * 3 + 1] = Math.sin(angle) * 0.5;
+  landmarkPositions[i * 3 + 2] = 0;
 }
 
 const geometry = new THREE.BufferGeometry();
-geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+const positionAttr = new THREE.BufferAttribute(landmarkPositions, 3);
+geometry.setAttribute("position", positionAttr);
 
 const pointsMaterial = new THREE.PointsMaterial({
   color: 0x38bdf8,
@@ -86,7 +96,10 @@ const origin = new THREE.Vector3(0, 0, 0);
 const headArrow = new THREE.ArrowHelper(dir, origin, 0.68, 0x38bdf8, 0.15, 0.09);
 faceGroup.add(headArrow);
 
-const targetRotation = new THREE.Euler(0, 0, 0, "YXZ");
+const _originTarget = new THREE.Vector3(0, 0, 0);
+const _poseMatrix = new THREE.Matrix4();
+const _targetQuat = new THREE.Quaternion();
+const _fallbackEuler = new THREE.Euler(0, 0, 0, "YXZ");
 let resetCameraRequested = false;
 let isLiveFace = false;
 
@@ -202,91 +215,113 @@ renderHud({ dotColor: "#f59e0b", statusText: "Connecting..." });
 
 // --- 4. Helper: Extract & Update Landmarks ---
 function updateLandmarks(landmarks3d) {
-  if (!Array.isArray(landmarks3d) || landmarks3d.length === 0) return;
-
-  const pts = landmarks3d.map((pt) =>
-    Array.isArray(pt) ? { x: pt[0], y: pt[1], z: pt[2] ?? 0 } : pt
-  );
+  if (!Array.isArray(landmarks3d) || landmarks3d.length !== LANDMARK_COUNT) return;
 
   let cx = 0,
     cy = 0,
     cz = 0;
-  for (const p of pts) {
-    cx += p.x ?? 0;
-    cy += p.y ?? 0;
-    cz += p.z ?? 0;
-  }
-  cx /= pts.length;
-  cy /= pts.length;
-  cz /= pts.length;
+  let validCount = 0;
 
-  const nextPositions = new Float32Array(pts.length * 3);
+  for (let i = 0; i < LANDMARK_COUNT; i++) {
+    const pt = landmarks3d[i];
+    const x = Array.isArray(pt) ? pt[0] : pt?.x;
+    const y = Array.isArray(pt) ? pt[1] : pt?.y;
+    const z = Array.isArray(pt) ? pt[2] : pt?.z;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      return;
+    }
+    cx += x;
+    cy += y;
+    cz += z;
+    validCount += 1;
+  }
+  if (validCount === 0) return;
+
+  cx /= validCount;
+  cy /= validCount;
+  cz /= validCount;
+
+  const arr = positionAttr.array;
   const scale = 0.25;
 
-  for (let i = 0; i < pts.length; i++) {
-    nextPositions[i * 3] = (pts[i].x - cx) * scale;
-    nextPositions[i * 3 + 1] = -(pts[i].y - cy) * scale;
-    nextPositions[i * 3 + 2] = -(pts[i].z - cz) * scale;
+  for (let i = 0; i < LANDMARK_COUNT; i++) {
+    const pt = landmarks3d[i];
+    const x = Array.isArray(pt) ? pt[0] : pt.x;
+    const y = Array.isArray(pt) ? pt[1] : pt.y;
+    const z = Array.isArray(pt) ? pt[2] : pt.z;
+    arr[i * 3] = (x - cx) * scale;
+    arr[i * 3 + 1] = -(y - cy) * scale;
+    arr[i * 3 + 2] = -(z - cz) * scale;
   }
 
-  geometry.setAttribute("position", new THREE.BufferAttribute(nextPositions, 3));
-  geometry.attributes.position.needsUpdate = true;
+  positionAttr.needsUpdate = true;
 }
 
 // --- 5. Helper: Apply Head Pose, Score & State Color ---
 function applyTelemetry(data) {
-  const fpsStr = data.fps ? `${Number(data.fps).toFixed(1)} FPS` : "-- FPS";
-  const modelStr = data.model_used ?? "--";
+  if (!data || typeof data !== "object") return;
 
-  if (data.face_detected === false) {
+  const fpsStr = Number.isFinite(Number(data.fps))
+    ? `${Number(data.fps).toFixed(1)} FPS`
+    : "-- FPS";
+  const modelStr = data.model_used ?? "--";
+  const rawSmoothed = Number(data.smoothed_state);
+  const stateIdx =
+    data.face_detected === false
+      ? 5
+      : Number.isInteger(rawSmoothed) && rawSmoothed >= 0 && rawSmoothed <= 5
+        ? rawSmoothed
+        : 5;
+  const safeProbs =
+    Array.isArray(data.smoothed_probs) && data.smoothed_probs.length === 6
+      ? data.smoothed_probs
+      : null;
+
+  if (data.face_detected === false || stateIdx === 5) {
     isLiveFace = false;
-    pointsMaterial.color.setHex(0x64748b);
-    headArrow.setColor(0x64748b);
-    targetRotation.set(0, 0, 0, "YXZ");
+    pointsMaterial.color.setHex(STATE_COLORS[5]);
+    headArrow.setColor(STATE_COLORS[5]);
+    _targetQuat.identity();
     renderHud({
       dotColor: "#f59e0b",
       statusText: "No Face",
-      stateText: "No Face Detected",
+      stateText: data.state_label ?? STATE_LABELS[5],
       productivityText: "--",
       alertsText: "None",
       metaText: `${modelStr} · ${fpsStr}`,
-      probs: data.smoothed_probs ?? null,
+      probs: safeProbs,
     });
     return;
   }
 
   isLiveFace = true;
-  if (data.landmarks_3d) {
+  if (
+    data.face_detected !== false &&
+    Array.isArray(data.landmarks_3d) &&
+    data.landmarks_3d.length === LANDMARK_COUNT
+  ) {
     updateLandmarks(data.landmarks_3d);
   }
 
-  const euler = data.head_euler_deg;
-  if (euler) {
-    const pitch = THREE.MathUtils.degToRad(euler.pitch ?? euler.x ?? 0);
-    const yaw = THREE.MathUtils.degToRad(euler.yaw ?? euler.y ?? 0);
-    const roll = THREE.MathUtils.degToRad(euler.roll ?? euler.z ?? 0);
-    targetRotation.set(pitch * 0.75, yaw * 0.75, -roll * 0.75, "YXZ");
+  if (
+    Array.isArray(data.pose_matrix) &&
+    data.pose_matrix.length === 16 &&
+    data.pose_matrix.every(Number.isFinite)
+  ) {
+    _poseMatrix.fromArray(data.pose_matrix);
+    _targetQuat.setFromRotationMatrix(_poseMatrix);
+  } else if (data.head_euler_deg && typeof data.head_euler_deg === "object") {
+    const euler = data.head_euler_deg;
+    const pitch = THREE.MathUtils.degToRad(Number(euler.pitch ?? euler.x ?? 0) || 0);
+    const yaw = THREE.MathUtils.degToRad(Number(euler.yaw ?? euler.y ?? 0) || 0);
+    const roll = THREE.MathUtils.degToRad(Number(euler.roll ?? euler.z ?? 0) || 0);
+    _fallbackEuler.set(pitch * 0.75, yaw * 0.75, -roll * 0.75, "YXZ");
+    _targetQuat.setFromEuler(_fallbackEuler);
   }
 
   const rawScore = Number(data.productivity_score ?? 0);
   const pct = rawScore > 1 ? rawScore : rawScore * 100;
-  const normalizedScore = rawScore > 1 ? rawScore / 100 : rawScore;
-  const label = String(data.state_label ?? "").toLowerCase();
-
-  let hexColor = 0xf59e0b; // Amber
-  if (
-    label.includes("focus") ||
-    label.includes("attentive") ||
-    normalizedScore >= 0.65
-  ) {
-    hexColor = 0x22c55e; // Green
-  } else if (
-    label.includes("distract") ||
-    label.includes("drowsy") ||
-    normalizedScore < 0.35
-  ) {
-    hexColor = 0xef4444; // Red
-  }
+  const hexColor = STATE_COLORS[stateIdx] ?? 0xf59e0b;
 
   pointsMaterial.color.setHex(hexColor);
   headArrow.setColor(hexColor);
@@ -299,11 +334,11 @@ function applyTelemetry(data) {
   renderHud({
     dotColor: "#22c55e",
     statusText: "Live",
-    stateText: data.state_label ?? data.smoothed_state ?? "Active",
+    stateText: data.state_label ?? STATE_LABELS[stateIdx] ?? "Unknown",
     productivityText: Number.isFinite(pct) ? `${pct.toFixed(1)}%` : "--",
     alertsText,
     metaText: `${modelStr} · ${fpsStr}`,
-    probs: data.smoothed_probs ?? null,
+    probs: safeProbs,
   });
 }
 
@@ -373,28 +408,14 @@ function animate() {
   const elapsed = clock.getElapsedTime();
   faceGroup.position.y = isLiveFace ? Math.sin(elapsed * 2.2) * 0.015 : 0;
 
-  faceGroup.rotation.x = THREE.MathUtils.lerp(
-    faceGroup.rotation.x,
-    targetRotation.x,
-    0.15
-  );
-  faceGroup.rotation.y = THREE.MathUtils.lerp(
-    faceGroup.rotation.y,
-    targetRotation.y,
-    0.15
-  );
-  faceGroup.rotation.z = THREE.MathUtils.lerp(
-    faceGroup.rotation.z,
-    targetRotation.z,
-    0.15
-  );
+  faceGroup.quaternion.slerp(_targetQuat, 0.15);
 
   if (resetCameraRequested) {
     camera.position.lerp(defaultCameraPos, 0.12);
-    controls.target.lerp(new THREE.Vector3(0, 0, 0), 0.12);
+    controls.target.lerp(_originTarget, 0.12);
     if (camera.position.distanceTo(defaultCameraPos) < 0.01) {
       camera.position.copy(defaultCameraPos);
-      controls.target.set(0, 0, 0);
+      controls.target.copy(_originTarget);
       resetCameraRequested = false;
     }
   }
