@@ -73,33 +73,75 @@ STREAM_FPS: float = 18.0
 
 
 def _build_face_template() -> np.ndarray:
-    """Create a deterministic 478x3 face-shaped landmark template centered at #4."""
-    pts = np.zeros((478, 3), dtype=np.float64)
+    """Create a deterministic 478x3 face-shaped template in MediaPipe coords.
+
+    MediaPipe normalized image coordinates use +X right, +Y down, and -Z toward
+    the camera (nose tip protrudes in -Z). Landmark #4 (nose tip) is pinned at
+    [0.0, 0.0, 0.0].
+    """
+    pts: list[list[float]] = []
+
+    def add_ring(
+        cx: float,
+        cy: float,
+        rx: float,
+        ry: float,
+        count: int,
+        z_base: float,
+        z_curve: float = 0.0,
+    ) -> None:
+        for i in range(count):
+            a = (i / count) * 2.0 * math.pi
+            x = cx + math.cos(a) * rx
+            y = cy + math.sin(a) * ry
+            z = z_base + (math.cos(a) ** 2) * z_curve
+            pts.append([x, y, z])
+
+    # 1. Jaw & forehead oval contour (64 pts)
+    add_ring(0.0, 0.0, 0.62, 0.84, 64, z_base=0.18, z_curve=0.14)
+    # 2. Inner facial contour (48 pts)
+    add_ring(0.0, -0.02, 0.46, 0.66, 48, z_base=0.04, z_curve=0.08)
+    # 3. Left & right eye sockets (28 pts each) + iris rings (10 pts each)
+    add_ring(-0.24, -0.22, 0.13, 0.065, 28, z_base=-0.04)
+    add_ring(0.24, -0.22, 0.13, 0.065, 28, z_base=-0.04)
+    add_ring(-0.24, -0.22, 0.045, 0.045, 10, z_base=-0.06)
+    add_ring(0.24, -0.22, 0.045, 0.045, 10, z_base=-0.06)
+    # 4. Left & right eyebrows (16 pts each)
+    for side in (-1.0, 1.0):
+        for i in range(16):
+            t = i / 15.0
+            x = side * (0.10 + t * 0.28)
+            y = -0.35 - 0.05 * math.sin(t * math.pi)
+            z = -0.07 + 0.06 * t
+            pts.append([x, y, z])
+    # 5. Nose bridge & nostrils (32 pts)
+    for i in range(20):
+        t = i / 19.0
+        y = -0.22 + t * 0.28
+        z = -0.06 - 0.16 * math.sin(t * math.pi * 0.85)
+        pts.append([0.0, y, z])
+    add_ring(0.0, 0.06, 0.09, 0.05, 12, z_base=-0.16)
+    # 6. Outer & inner mouth ellipse (36 + 20 pts)
+    add_ring(0.0, 0.34, 0.21, 0.085, 36, z_base=-0.09, z_curve=0.04)
+    add_ring(0.0, 0.34, 0.13, 0.04, 20, z_base=-0.08)
+
+    # 7. Fill remaining points across a smooth facial surface up to 478
     golden_angle = math.pi * (3.0 - math.sqrt(5.0))
-
-    for i in range(478):
-        # Distribute points across an ellipsoidal facial shell
-        y = 1.0 - (i / 477.0) * 2.0
-        radius = math.sqrt(max(0.0, 1.0 - y * y))
+    remaining = 478 - len(pts)
+    for i in range(remaining):
+        y = -0.78 + (i / max(1, remaining - 1)) * 1.56
+        radius = math.sqrt(max(0.0, 1.0 - (y / 0.84) ** 2))
         theta = golden_angle * i
-        x = math.cos(theta) * radius * 0.72
-        z = abs(math.sin(theta)) * radius * 0.45
+        x = math.cos(theta) * radius * 0.56
+        z = -abs(math.sin(theta)) * radius * 0.22 + 0.05
+        pts.append([x, y, z])
 
-        # Subtle depth sculpting for eye sockets, nose bridge, and mouth region
-        if 0.15 < y < 0.45 and 0.15 < abs(x) < 0.45:
-            z -= 0.08
-        if abs(x) < 0.12 and -0.15 < y < 0.25:
-            z += 0.16
-        if -0.55 < y < -0.25 and abs(x) < 0.28:
-            z += 0.05
-
-        pts[i] = [x, y * 0.95, z]
-
-    # Pin landmark #4 (nose tip) at the origin
-    nose_offset = pts[4].copy()
-    pts -= nose_offset
-    pts[4] = np.array([0.0, 0.0, 0.0])
-    return pts
+    arr = np.array(pts[:478], dtype=np.float64)
+    # Pin landmark #4 (nose tip) at the origin so head-local coords stay centered
+    arr[4] = np.array([0.0, 0.0, -0.22])
+    arr -= arr[4].copy()
+    arr[4] = np.array([0.0, 0.0, 0.0])
+    return arr
 
 
 _BASE_FACE_TEMPLATE = _build_face_template()
@@ -170,9 +212,7 @@ def generate_synthetic_frame(elapsed_sec: float, fps: float = STREAM_FPS) -> Tel
     probs = [0.03] * 6
     probs[state_idx] = 0.85
 
-    rot = _rotation_matrix_3x3(yaw * 0.5, pitch * 0.5, roll * 0.5)
-    rotated_pts = (_BASE_FACE_TEMPLATE @ rot.T).tolist()
-    landmarks_3d = [[round(c, 5) for c in pt] for pt in rotated_pts]
+    landmarks_3d = [[round(float(c), 5) for c in pt] for pt in _BASE_FACE_TEMPLATE]
 
     active_alerts = ["R1_SUSTAINED_DROWSINESS"] if state_idx == 4 else []
     productivity_score = round(82.0 + 10.0 * math.cos(elapsed_sec * 0.15), 2)

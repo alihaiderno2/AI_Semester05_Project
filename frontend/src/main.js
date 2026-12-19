@@ -83,17 +83,52 @@ const geometry = new THREE.BufferGeometry();
 const positionAttr = new THREE.BufferAttribute(landmarkPositions, 3);
 geometry.setAttribute("position", positionAttr);
 
+const STATE_BAR_COLORS = [
+  "#22c55e", // 0: Focused
+  "#f59e0b", // 1: Head Turned
+  "#f59e0b", // 2: Looking Down
+  "#f59e0b", // 3: Eyes Distracted
+  "#ef4444", // 4: Drowsy
+  "#64748b", // 5: Not Present
+];
+
+function createCircleSpriteTexture() {
+  const size = 64;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    const center = size / 2;
+    const grad = ctx.createRadialGradient(center, center, 2, center, center, center - 2);
+    grad.addColorStop(0, "rgba(255, 255, 255, 1.0)");
+    grad.addColorStop(0.75, "rgba(255, 255, 255, 0.95)");
+    grad.addColorStop(1, "rgba(255, 255, 255, 0.0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(center, center, center - 2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 const pointsMaterial = new THREE.PointsMaterial({
   color: 0x38bdf8,
-  size: 0.042,
+  size: 0.038,
+  map: createCircleSpriteTexture(),
+  transparent: true,
+  alphaTest: 0.25,
+  depthWrite: false,
 });
 
 const facePoints = new THREE.Points(geometry, pointsMaterial);
 faceGroup.add(facePoints);
 
 const dir = new THREE.Vector3(0, 0, 1);
-const origin = new THREE.Vector3(0, 0, 0);
-const headArrow = new THREE.ArrowHelper(dir, origin, 0.68, 0x38bdf8, 0.15, 0.09);
+const origin = new THREE.Vector3(0, 0.04, 0.14);
+const headArrow = new THREE.ArrowHelper(dir, origin, 0.62, 0x38bdf8, 0.14, 0.08);
 faceGroup.add(headArrow);
 
 const _originTarget = new THREE.Vector3(0, 0, 0);
@@ -102,6 +137,7 @@ const _targetQuat = new THREE.Quaternion();
 const _fallbackEuler = new THREE.Euler(0, 0, 0, "YXZ");
 let resetCameraRequested = false;
 let isLiveFace = false;
+let lastProductivityPct = null;
 
 // --- 3. Clean Professional HUD ---
 const hud = document.createElement("div");
@@ -160,10 +196,12 @@ function renderHud({
             Smoothed Probs
           </div>
           ${entries
-            .map(([k, v]) => {
+            .map(([k, v], idx) => {
               const pct = toPct(v);
               const isTop = pct === maxPct && pct > 0;
-              const barColor = isTop ? "#22c55e" : "#38bdf8";
+              const stateColor = STATE_BAR_COLORS[idx] ?? "#38bdf8";
+              const barColor = stateColor;
+              const barOpacity = isTop ? "1" : "0.45";
               const labelWeight = isTop ? "600" : "400";
               const labelColor = isTop ? "#f8fafc" : "#cbd5e1";
 
@@ -174,7 +212,7 @@ function renderHud({
                     <span>${pct.toFixed(0)}%</span>
                   </div>
                   <div style="height:5px; border-radius:999px; background:rgba(148,163,184,0.16); overflow:hidden;">
-                    <div style="width:${pct.toFixed(1)}%; height:100%; background:${barColor}; border-radius:999px;"></div>
+                    <div style="width:${pct.toFixed(1)}%; height:100%; background:${barColor}; opacity:${barOpacity}; border-radius:999px;"></div>
                   </div>
                 </div>
               `;
@@ -242,7 +280,7 @@ function updateLandmarks(landmarks3d) {
   cz /= validCount;
 
   const arr = positionAttr.array;
-  const scale = 0.25;
+  const scale = 0.55;
 
   for (let i = 0; i < LANDMARK_COUNT; i++) {
     const pt = landmarks3d[i];
@@ -282,11 +320,15 @@ function applyTelemetry(data) {
     pointsMaterial.color.setHex(STATE_COLORS[5]);
     headArrow.setColor(STATE_COLORS[5]);
     _targetQuat.identity();
+    const pausedProd =
+      lastProductivityPct !== null
+        ? `<span style="color:#64748b">${lastProductivityPct.toFixed(1)}% (paused)</span>`
+        : "--";
     renderHud({
       dotColor: "#f59e0b",
       statusText: "No Face",
       stateText: data.state_label ?? STATE_LABELS[5],
-      productivityText: "--",
+      productivityText: pausedProd,
       alertsText: "None",
       metaText: `${modelStr} · ${fpsStr}`,
       probs: safeProbs,
@@ -321,6 +363,9 @@ function applyTelemetry(data) {
 
   const rawScore = Number(data.productivity_score ?? 0);
   const pct = rawScore > 1 ? rawScore : rawScore * 100;
+  if (Number.isFinite(pct)) {
+    lastProductivityPct = pct;
+  }
   const hexColor = STATE_COLORS[stateIdx] ?? 0xf59e0b;
 
   pointsMaterial.color.setHex(hexColor);
