@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import faceTopology from "./face_topology.json";
 
 const WS_URL = "ws://localhost:8000/ws/telemetry";
 
@@ -83,6 +84,33 @@ const geometry = new THREE.BufferGeometry();
 const positionAttr = new THREE.BufferAttribute(landmarkPositions, 3);
 geometry.setAttribute("position", positionAttr);
 
+// 1. Soft translucent wireframe tesselation sharing positionAttr
+const tesselationGeometry = new THREE.BufferGeometry();
+tesselationGeometry.setAttribute("position", positionAttr);
+tesselationGeometry.setIndex(faceTopology.tesselation.flat());
+const tesselationMaterial = new THREE.LineBasicMaterial({
+  color: 0x38bdf8,
+  transparent: true,
+  opacity: 0.22,
+});
+const faceTesselation = new THREE.LineSegments(tesselationGeometry, tesselationMaterial);
+faceGroup.add(faceTesselation);
+
+// 2. Brighter facial feature outlines (contours + irises) sharing positionAttr
+const contourGeometry = new THREE.BufferGeometry();
+contourGeometry.setAttribute("position", positionAttr);
+contourGeometry.setIndex([
+  ...faceTopology.contours.flat(),
+  ...faceTopology.irises.flat(),
+]);
+const contourMaterial = new THREE.LineBasicMaterial({
+  color: 0x22c55e,
+  transparent: true,
+  opacity: 0.85,
+});
+const faceContours = new THREE.LineSegments(contourGeometry, contourMaterial);
+faceGroup.add(faceContours);
+
 const STATE_BAR_COLORS = [
   "#22c55e", // 0: Focused
   "#f59e0b", // 1: Head Turned
@@ -116,7 +144,7 @@ function createCircleSpriteTexture() {
 
 const pointsMaterial = new THREE.PointsMaterial({
   color: 0x38bdf8,
-  size: 0.038,
+  size: 0.028,
   map: createCircleSpriteTexture(),
   transparent: true,
   alphaTest: 0.25,
@@ -126,9 +154,11 @@ const pointsMaterial = new THREE.PointsMaterial({
 const facePoints = new THREE.Points(geometry, pointsMaterial);
 faceGroup.add(facePoints);
 
+// Gaze arrow originates near eye/nose bridge center and points +Z out the FRONT
 const dir = new THREE.Vector3(0, 0, 1);
-const origin = new THREE.Vector3(0, 0.04, 0.14);
+const origin = new THREE.Vector3(0, 0, 0);
 const headArrow = new THREE.ArrowHelper(dir, origin, 0.62, 0x38bdf8, 0.14, 0.08);
+headArrow.position.set(0, 0.08, 0.12);
 faceGroup.add(headArrow);
 
 const _originTarget = new THREE.Vector3(0, 0, 0);
@@ -281,6 +311,12 @@ function updateLandmarks(landmarks3d) {
 
   const arr = positionAttr.array;
   const scale = 0.55;
+  // Auto-detect MediaPipe (-Z nose, +Y down) vs Three.js (+Z nose, +Y up)
+  const nosePt = landmarks3d[4];
+  const noseZ = Array.isArray(nosePt) ? nosePt[2] : nosePt.z;
+  const flipYZ = noseZ < cz;
+  const ySign = flipYZ ? -1 : 1;
+  const zSign = flipYZ ? -1 : 1;
 
   for (let i = 0; i < LANDMARK_COUNT; i++) {
     const pt = landmarks3d[i];
@@ -288,8 +324,8 @@ function updateLandmarks(landmarks3d) {
     const y = Array.isArray(pt) ? pt[1] : pt.y;
     const z = Array.isArray(pt) ? pt[2] : pt.z;
     arr[i * 3] = (x - cx) * scale;
-    arr[i * 3 + 1] = -(y - cy) * scale;
-    arr[i * 3 + 2] = -(z - cz) * scale;
+    arr[i * 3 + 1] = (y - cy) * scale * ySign;
+    arr[i * 3 + 2] = (z - cz) * scale * zSign;
   }
 
   positionAttr.needsUpdate = true;
@@ -318,6 +354,10 @@ function applyTelemetry(data) {
   if (data.face_detected === false || stateIdx === 5) {
     isLiveFace = false;
     pointsMaterial.color.setHex(STATE_COLORS[5]);
+    tesselationMaterial.color.setHex(STATE_COLORS[5]);
+    contourMaterial.color.setHex(STATE_COLORS[5]);
+    tesselationMaterial.opacity = 0.1;
+    contourMaterial.opacity = 0.25;
     headArrow.setColor(STATE_COLORS[5]);
     _targetQuat.identity();
     const pausedProd =
@@ -369,6 +409,10 @@ function applyTelemetry(data) {
   const hexColor = STATE_COLORS[stateIdx] ?? 0xf59e0b;
 
   pointsMaterial.color.setHex(hexColor);
+  tesselationMaterial.color.setHex(hexColor);
+  contourMaterial.color.setHex(hexColor);
+  tesselationMaterial.opacity = 0.22;
+  contourMaterial.opacity = 0.85;
   headArrow.setColor(hexColor);
 
   const alertsText =
@@ -453,7 +497,9 @@ function animate() {
   const elapsed = clock.getElapsedTime();
   faceGroup.position.y = isLiveFace ? Math.sin(elapsed * 2.2) * 0.015 : 0;
 
-  faceGroup.quaternion.slerp(_targetQuat, 0.15);
+  // Keep faceGroup at identity rotation so 3D landmarks do not double-rotate;
+  // slerp only the gaze arrow quaternion from pose_matrix.
+  headArrow.quaternion.slerp(_targetQuat, 0.15);
 
   if (resetCameraRequested) {
     camera.position.lerp(defaultCameraPos, 0.12);
