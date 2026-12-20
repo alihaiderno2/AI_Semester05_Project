@@ -137,3 +137,102 @@ def test_websocket_live_stream_monkeypatched_cleanup(monkeypatch) -> None:
 
     assert state["cap_released"] is True
     assert state["tracker_closed"] is True
+
+
+def test_post_model_switch_and_validation() -> None:
+    client = TestClient(app)
+    live_main.RUNTIME.classifier = FocusClassifier("rf")
+    live_main.RUNTIME.model = "rf"
+
+    resp_xgb = client.post("/model", json={"model": "XGB"})
+    assert resp_xgb.status_code == 200
+    assert resp_xgb.json() == {"status": "ok", "model_used": "xgb"}
+    assert client.get("/health").json()["model"] == "xgb"
+
+    resp_rf = client.post("/model", json={"model": "rf"})
+    assert resp_rf.status_code == 200
+    assert resp_rf.json() == {"status": "ok", "model_used": "rf"}
+    assert client.get("/health").json()["model"] == "rf"
+
+    resp_bad = client.post("/model", json={"model": "cnn"})
+    assert resp_bad.status_code == 400
+
+
+def test_ws_switch_model_and_session_endpoints(monkeypatch, tmp_path) -> None:
+    from backend.mock_stream import ARKIT_BLENDSHAPE_KEYS
+    from backend.vision.face_tracker import FaceFrameResult, _IDENTITY_MATRIX_4X4
+    from shared.schemas import HeadEulerDeg, SessionReport
+
+    class DummyCapture:
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            return True, np.zeros((480, 640, 3), dtype=np.uint8)
+
+        def release(self) -> None:
+            return None
+
+    class DummyTracker:
+        def close(self) -> None:
+            return None
+
+        def process_rgb(self, rgb_frame: np.ndarray, timestamp_ms: int):
+            return FaceFrameResult(
+                face_detected=False,
+                landmarks_478=None,
+                pose_matrix=list(_IDENTITY_MATRIX_4X4),
+                head_euler_deg=HeadEulerDeg(yaw=0.0, pitch=0.0, roll=0.0),
+                blendshapes={k: 0.0 for k in ARKIT_BLENDSHAPE_KEYS},
+            )
+
+    monkeypatch.setattr(
+        live_main, "_open_capture", lambda _src, _w, _h: (DummyCapture(), False)
+    )
+    monkeypatch.setattr(live_main, "_create_tracker", lambda _t: DummyTracker())
+    monkeypatch.setattr(live_main.RUNTIME, "reports_dir", tmp_path)
+
+    client = TestClient(app)
+    client.post("/session/reset")
+    client.post("/model", json={"model": "rf"})
+
+    with client.websocket_connect("/ws/telemetry") as ws:
+        first = TelemetryPayload.model_validate(ws.receive_json())
+        assert first.model_used == "rf"
+
+        ws.send_json({"action": "switch_model", "model": "xgb"})
+        # Also send invalid command to verify WS stays open & emits only TelemetryPayload
+        ws.send_text("not-json")
+
+        seen_xgb = False
+        for _ in range(10):
+            frame = TelemetryPayload.model_validate(ws.receive_json())
+            if frame.model_used == "xgb":
+                seen_xgb = True
+                break
+        assert seen_xgb is True
+
+    # Live report snapshot
+    rep_resp = client.get("/session/report")
+    assert rep_resp.status_code == 200
+    live_report = SessionReport.model_validate(rep_resp.json())
+    assert live_report.total_duration_sec >= 0.0
+
+    # Stop & export to tmp_path
+    stop_resp = client.post("/session/stop")
+    assert stop_resp.status_code == 200
+    saved_path = stop_resp.headers.get("X-Report-Path")
+    assert saved_path is not None
+    exported = SessionReport.model_validate(stop_resp.json())
+    assert exported.model_used == "xgb"
+
+    # Reset clears session counters
+    reset_resp = client.post("/session/reset")
+    assert reset_resp.status_code == 200
+    assert reset_resp.json() == {"status": "reset"}
+    after_reset = SessionReport.model_validate(client.get("/session/report").json())
+    assert after_reset.total_duration_sec == 0.0
+
+    # Restore default rf model cleanly
+    client.post("/model", json={"model": "rf"})
+

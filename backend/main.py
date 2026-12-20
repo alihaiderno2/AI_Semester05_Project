@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,11 +16,13 @@ from typing import Literal, Optional, Union
 import cv2
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from backend.reasoning.fol_rules import FOLRuleEngine
 from backend.reasoning.markov_smoother import MarkovSmoother
+from backend.session_tracker import SessionTracker
 from backend.vision.calibrator import NeutralCalibrator
 from backend.vision.face_tracker import FaceTracker
 from backend.vision.facemesh_tracker import FaceMeshTracker
@@ -26,6 +30,7 @@ from backend.vision.focus_classifier import FocusClassifier, ModelType
 from shared.schemas import (
     CLASS_LABELS,
     FOLRuleEngineProtocol,
+    SessionReport,
     StateSmootherProtocol,
     TelemetryPayload,
 )
@@ -112,6 +117,8 @@ def process_frame_bgr(
     fps_override: float | None = None,
     calibrator: NeutralCalibrator | None = None,
     mode: PipelineMode = "hybrid",
+    session_tracker: SessionTracker | None = None,
+    state_lock: threading.Lock | None = None,
 ) -> TelemetryPayload:
     """Process one BGR frame into a validated TelemetryPayload."""
     safe_dt = max(0.0, float(dt))
@@ -119,45 +126,64 @@ def process_frame_bgr(
     rgb = cv2.cvtColor(flipped, cv2.COLOR_BGR2RGB)
 
     face_res = tracker.process_rgb(rgb, ts_ms)
-    _, raw_probs_6 = classifier.predict_frame(face_res.landmarks_478)
 
-    if mode == "hybrid" and calibrator is not None:
-        cal_res = calibrator.update(
-            landmarks_478=face_res.landmarks_478 if face_res.face_detected else None,
-            euler=face_res.head_euler_deg,
+    lock_ctx = state_lock if state_lock is not None else contextlib.nullcontext()
+    with lock_ctx:
+        _, raw_probs_6 = classifier.predict_frame(face_res.landmarks_478)
+        model_used = classifier.model_type
+
+        if mode == "hybrid" and calibrator is not None:
+            cal_res = calibrator.update(
+                landmarks_478=face_res.landmarks_478 if face_res.face_detected else None,
+                euler=face_res.head_euler_deg,
+                blendshapes=face_res.blendshapes,
+                dt=safe_dt,
+            )
+            obs_probs = (
+                calibrator.apply_hybrid_bias(raw_probs_6, cal_res)
+                if face_res.face_detected
+                else raw_probs_6
+            )
+        else:
+            obs_probs = raw_probs_6
+
+        smoothed_state, smoothed_probs = smoother.update(
+            obs_probs, face_res.face_detected
+        )
+        state_label = CLASS_LABELS[smoothed_state]
+
+        state_tracker.stats[state_label] += safe_dt
+        state_tracker.session_elapsed_sec += safe_dt
+        if smoothed_state != 5:
+            state_tracker.active_time_sec += safe_dt
+
+        if session_tracker is not None:
+            rolling_pct = session_tracker.get_rolling_5min_focus_pct()
+        else:
+            rolling_pct = (
+                (state_tracker.stats["Focused"] / state_tracker.active_time_sec) * 100.0
+                if state_tracker.active_time_sec > 0.0
+                else 0.0
+            )
+
+        active_alerts, pause_timer = fol.evaluate(
+            smoothed_state=smoothed_state,
             blendshapes=face_res.blendshapes,
             dt=safe_dt,
+            session_elapsed_sec=state_tracker.session_elapsed_sec,
+            rolling_5min_focus_pct=rolling_pct,
         )
-        obs_probs = (
-            calibrator.apply_hybrid_bias(raw_probs_6, cal_res)
-            if face_res.face_detected
-            else raw_probs_6
-        )
-    else:
-        obs_probs = raw_probs_6
 
-    smoothed_state, smoothed_probs = smoother.update(obs_probs, face_res.face_detected)
-    state_label = CLASS_LABELS[smoothed_state]
-
-    state_tracker.stats[state_label] += safe_dt
-    state_tracker.session_elapsed_sec += safe_dt
-    if smoothed_state != 5:
-        state_tracker.active_time_sec += safe_dt
-
-    productivity_score = (
-        (state_tracker.stats["Focused"] / state_tracker.active_time_sec) * 100.0
-        if state_tracker.active_time_sec > 0.0
-        else 0.0
-    )
-    productivity_score = float(np.clip(productivity_score, 0.0, 100.0))
-
-    active_alerts, _ = fol.evaluate(
-        smoothed_state=smoothed_state,
-        blendshapes=face_res.blendshapes,
-        dt=safe_dt,
-        session_elapsed_sec=state_tracker.session_elapsed_sec,
-        rolling_5min_focus_pct=productivity_score,
-    )
+        if session_tracker is not None:
+            session_tracker.record_frame(smoothed_state, safe_dt, pause_timer)
+            productivity_score = session_tracker.get_productivity_score()
+        else:
+            productivity_score = (
+                (state_tracker.stats["Focused"] / state_tracker.active_time_sec) * 100.0
+                if state_tracker.active_time_sec > 0.0
+                else 0.0
+            )
+            productivity_score = float(np.clip(productivity_score, 0.0, 100.0))
 
     landmarks_3d = (
         to_display_landmarks(face_res.landmarks_478)
@@ -181,7 +207,7 @@ def process_frame_bgr(
     return TelemetryPayload.model_validate(
         {
             "timestamp": time.time(),
-            "model_used": classifier.model_type,
+            "model_used": model_used,
             "face_detected": face_res.face_detected,
             "raw_state": int(np.argmax(raw_probs_6)),
             "smoothed_state": smoothed_state,
@@ -223,18 +249,26 @@ def _create_tracker(tracker_type: TrackerType) -> AnyTracker:
     return FaceMeshTracker()
 
 
+@dataclass
 class LiveRuntimeConfig:
-    """Mutable runtime settings for CLI and uvicorn execution."""
+    """Mutable runtime settings and shared session state for CLI/uvicorn."""
 
-    source: str = _env_source()
-    model: ModelType = _env_model()
-    tracker: TrackerType = _env_tracker()
-    mode: PipelineMode = _env_mode()
-    fps: float = _env_fps()
+    source: str = field(default_factory=_env_source)
+    model: ModelType = field(default_factory=_env_model)
+    tracker: TrackerType = field(default_factory=_env_tracker)
+    mode: PipelineMode = field(default_factory=_env_mode)
+    fps: float = field(default_factory=_env_fps)
     width: int = 640
     height: int = 480
     is_streaming: bool = False
-    calibrator: NeutralCalibrator = NeutralCalibrator()
+    state_lock: threading.Lock = field(default_factory=threading.Lock)
+    classifier: Optional[FocusClassifier] = None
+    calibrator: NeutralCalibrator = field(default_factory=NeutralCalibrator)
+    smoother: MarkovSmoother = field(default_factory=MarkovSmoother)
+    fol: FOLRuleEngine = field(default_factory=FOLRuleEngine)
+    session_tracker: SessionTracker = field(default_factory=SessionTracker)
+    timing: SessionTimingState = field(default_factory=SessionTimingState)
+    reports_dir: Optional[Path] = None
 
 
 RUNTIME = LiveRuntimeConfig()
@@ -250,29 +284,103 @@ app.add_middleware(
 )
 
 
+class ModelSwitchRequest(BaseModel):
+    """Request body for POST /model."""
+
+    model: str
+
+
+def _apply_model_switch(target_raw: str) -> ModelType:
+    target = target_raw.strip().lower()
+    if target not in ("rf", "xgb"):
+        raise ValueError(f"Unsupported model {target_raw!r}; expected 'rf' or 'xgb'.")
+    model_key: ModelType = "xgb" if target == "xgb" else "rf"
+    with RUNTIME.state_lock:
+        RUNTIME.model = model_key
+        if RUNTIME.classifier is not None:
+            RUNTIME.classifier.switch_model(model_key)
+    return model_key
+
+
 @app.get("/health")
 def health() -> dict[str, object]:
     """Health check endpoint."""
+    with RUNTIME.state_lock:
+        model_val = RUNTIME.model
+        calibrated_val = RUNTIME.calibrator.calibrated
     return {
         "status": "ok",
         "mode": RUNTIME.mode,
         "tracker": RUNTIME.tracker,
         "source": RUNTIME.source,
-        "model": RUNTIME.model,
+        "model": model_val,
         "streaming": RUNTIME.is_streaming,
-        "calibrated": RUNTIME.calibrator.calibrated,
+        "calibrated": calibrated_val,
     }
 
 
 @app.post("/calibrate")
 def trigger_calibrate() -> dict[str, str]:
     """Trigger neutral baseline recalibration."""
-    RUNTIME.calibrator.reset()
+    with RUNTIME.state_lock:
+        RUNTIME.calibrator.reset()
     return {"status": "calibrating"}
 
 
+@app.post("/model")
+def switch_model_endpoint(body: ModelSwitchRequest) -> dict[str, str]:
+    """Switch active focus classifier between 'rf' and 'xgb' live."""
+    try:
+        model_key = _apply_model_switch(body.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", "model_used": model_key}
+
+
+@app.get("/session/report", response_model=SessionReport)
+def get_session_report() -> SessionReport:
+    """Return a live Contract 2 SessionReport snapshot without stopping the session."""
+    with RUNTIME.state_lock:
+        return RUNTIME.session_tracker.build_report(
+            model_used=RUNTIME.model,
+            flicker_comparison=RUNTIME.smoother.get_flicker_stats(),
+            fol_alerts=RUNTIME.fol.get_triggered_events(),
+        )
+
+
+@app.post("/session/stop")
+def stop_session_and_export() -> Response:
+    """Build final SessionReport, save to reports/, and return JSON with X-Report-Path."""
+    with RUNTIME.state_lock:
+        report = RUNTIME.session_tracker.build_report(
+            model_used=RUNTIME.model,
+            flicker_comparison=RUNTIME.smoother.get_flicker_stats(),
+            fol_alerts=RUNTIME.fol.get_triggered_events(),
+        )
+        saved_path = RUNTIME.session_tracker.save_report(
+            report, reports_dir=RUNTIME.reports_dir
+        )
+    return Response(
+        content=report.model_dump_json(),
+        media_type="application/json",
+        headers={"X-Report-Path": str(saved_path)},
+    )
+
+
+@app.post("/session/reset")
+def reset_session() -> dict[str, str]:
+    """Reset session durations, MarkovSmoother, FOLRuleEngine, and calibrator."""
+    with RUNTIME.state_lock:
+        RUNTIME.session_tracker.reset()
+        RUNTIME.smoother.reset()
+        RUNTIME.fol.reset()
+        RUNTIME.calibrator.reset()
+        RUNTIME.timing = SessionTimingState()
+    return {"status": "reset"}
+
+
 async def _ws_command_listener(websocket: WebSocket) -> None:
-    """Listen for incoming WebSocket JSON commands (e.g., {"action": "calibrate"})."""
+    """Listen for incoming WebSocket JSON commands (calibrate, switch_model)."""
     try:
         while True:
             raw_msg = await websocket.receive_text()
@@ -280,8 +388,18 @@ async def _ws_command_listener(websocket: WebSocket) -> None:
                 msg = json.loads(raw_msg)
             except json.JSONDecodeError:
                 continue
-            if isinstance(msg, dict) and msg.get("action") == "calibrate":
-                RUNTIME.calibrator.reset()
+            if not isinstance(msg, dict):
+                continue
+
+            action = msg.get("action")
+            if action == "calibrate":
+                with RUNTIME.state_lock:
+                    RUNTIME.calibrator.reset()
+            elif action == "switch_model":
+                model_val = msg.get("model")
+                if isinstance(model_val, str):
+                    with contextlib.suppress(ValueError):
+                        _apply_model_switch(model_val)
     except WebSocketDisconnect:
         return
     except Exception:
@@ -301,7 +419,8 @@ async def websocket_telemetry(websocket: WebSocket) -> None:
         tracker: Optional[AnyTracker] = None
         listener_task: Optional[asyncio.Task[None]] = None
         RUNTIME.is_streaming = True
-        RUNTIME.calibrator.reset()
+        with RUNTIME.state_lock:
+            RUNTIME.calibrator.reset()
         try:
             cap, is_video_file = await asyncio.to_thread(
                 _open_capture, RUNTIME.source, RUNTIME.width, RUNTIME.height
@@ -311,10 +430,12 @@ async def websocket_telemetry(websocket: WebSocket) -> None:
                 return
 
             tracker = await asyncio.to_thread(_create_tracker, RUNTIME.tracker)
-            classifier = await asyncio.to_thread(FocusClassifier, RUNTIME.model)
-            smoother = MarkovSmoother()
-            fol = FOLRuleEngine()
-            timing = SessionTimingState()
+            with RUNTIME.state_lock:
+                if RUNTIME.classifier is None:
+                    RUNTIME.classifier = FocusClassifier(RUNTIME.model)
+                elif RUNTIME.classifier.model_type != RUNTIME.model:
+                    RUNTIME.classifier.switch_model(RUNTIME.model)
+                classifier = RUNTIME.classifier
 
             listener_task = asyncio.create_task(_ws_command_listener(websocket))
 
@@ -347,12 +468,14 @@ async def websocket_telemetry(websocket: WebSocket) -> None:
                         ts_ms=ts_ms,
                         tracker=tracker,
                         classifier=classifier,
-                        smoother=smoother,
-                        fol=fol,
+                        smoother=RUNTIME.smoother,
+                        fol=RUNTIME.fol,
                         dt=dt,
-                        state_tracker=timing,
+                        state_tracker=RUNTIME.timing,
                         calibrator=RUNTIME.calibrator,
                         mode=RUNTIME.mode,
+                        session_tracker=RUNTIME.session_tracker,
+                        state_lock=RUNTIME.state_lock,
                     )
 
                 payload = await asyncio.to_thread(_step)
