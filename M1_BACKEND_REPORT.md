@@ -146,9 +146,9 @@ backend/tests/test_pose_fallback.py::test_estimate_pose_solvepnp_rejects_bad_sha
 
 ---
 
-## 5. Landmark Parity Verdict & M2 Latency Budget
+## 5. Landmark Parity Verdict & M2 Architectural Pivot
 
-Measured on `C:\Users\User\Desktop\AI_Project_Semester05\recorded_videos\Drowsy_1772695315.avi` (`backend/vision/parity_report.json`):
+### Initial Calm-Clip Baseline (`recorded_videos/Drowsy_1772695315.avi`, 200 frames)
 
 | Metric | Value |
 | :--- | :--- |
@@ -159,11 +159,26 @@ Measured on `C:\Users\User\Desktop\AI_Project_Semester05\recorded_videos\Drowsy_
 | Mean Normalized Z-Axis Abs Diff | `0.01354` |
 | Avg `FaceMesh` CPU Latency | `18.05 ms` |
 | Avg `FaceLandmarker` CPU Latency | `50.79 ms` |
-| **Verdict** | **`SINGLE_PASS_OK`** |
+| **Calm-Clip Verdict** | **`SINGLE_PASS_OK`** |
 
-- **Milestone 2 Clearance:** Single-pass `FaceLandmarker` (`backend/vision/face_tracker.py`) is cleared for Milestone 2 without retraining the v1.0 RF or XGBoost models (`pose_fallback.py` is retained as a fast-mode backup).
-- **M2 Latency Budget:** At `50.79 ms` raw extraction latency, target **15 FPS** streaming in Milestone 2 (`backend/main.py`) to leave CPU headroom for classifiers, JSON serialization, and Chrome WebGL on 8 GB RAM laptops.
-- **Follow-up Check:** Re-run `.\.venv\Scripts\python.exe backend/vision/test_parity.py --video evaluation/demo_clip.mp4 --max-frames 1800` once Member 3 delivers the full 60-second multi-state evaluation clip.
+### Authoritative Full 60-Second Multi-State Benchmark (`evaluation/demo_clip.mp4`)
+
+Measured across all 6 behavioral states (`backend/vision/parity_report.json`):
+
+| Metric | Value |
+| :--- | :--- |
+| Total / Dual-Detected Frames | `916 / 897` |
+| RF Label Agreement | **`74.92%`** (mean abs prob diff `0.09021`) |
+| XGBoost Label Agreement | **`39.46%`** (mean abs prob diff `0.17256`) |
+| Mean Normalized Landmark L2 Diff | `0.04376` |
+| Mean Normalized Z-Axis Abs Diff | `0.02138` |
+| Avg `FaceMesh` CPU Latency | `12.69 ms` |
+| Avg `FaceLandmarker` CPU Latency | `36.21 ms` (~2.9× slower) |
+| **Authoritative Verdict** | **`USE_SOLVEPNP_FALLBACK`** |
+
+- **Milestone 2 Architectural Pivot:** Because `FaceLandmarker`'s Z-coordinate drift across dynamic head poses dropped RF/XGBoost parity to `74.92%` / `39.46%`, `backend/main.py` defaults to **`FaceMesh` + `cv2.solvePnP` + EAR blink proxy** (restoring exact `.pkl` parity and ~2.9× faster CPU throughput at `12.69 ms/frame`), while retaining `--tracker landmarker` as an optional CLI flag.
+- **M2 Latency Budget:** Target **15 FPS** streaming in Milestone 2 (`backend/main.py`) to leave CPU headroom for classifiers, Markov/FOL reasoning, JSON serialization, and Chrome WebGL on 8 GB RAM laptops.
+- **Evaluation Clip Note:** The initial `evaluation/demo_clip.mp4` only contained `19` frames (~1.2 s) without a face, which is shorter than the `5.0s` `R3_USER_ABSENT_PAUSE` threshold. A clean re-record of the final 10-second `Not Present` window is recommended for Member 3's full evaluation run.
 
 ---
 
