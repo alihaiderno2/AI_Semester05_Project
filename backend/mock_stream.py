@@ -11,6 +11,7 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from shared.schemas import CLASS_LABELS, HeadEulerDeg, TelemetryPayload
 
@@ -71,6 +72,22 @@ ARKIT_BLENDSHAPE_KEYS: tuple[str, ...] = (
 
 STREAM_FPS: float = 18.0
 
+STREAM_STATE: dict[str, object] = {
+    "model": "rf",
+    "calibrated": False,
+    "calibration_count": 0,
+    "session_started_at": time.monotonic(),
+    "session_stopped": False,
+    "samples": 0,
+    "focused_samples": 0,
+    "productivity_sum": 0.0,
+    "alerts_count": 0,
+}
+
+
+class ModelSwitchRequest(BaseModel):
+    model: str
+
 
 def _build_face_template() -> np.ndarray:
     """Create a deterministic 478x3 face-shaped template in MediaPipe coords.
@@ -97,16 +114,12 @@ def _build_face_template() -> np.ndarray:
             z = z_base + (math.cos(a) ** 2) * z_curve
             pts.append([x, y, z])
 
-    # 1. Jaw & forehead oval contour (64 pts)
     add_ring(0.0, 0.0, 0.62, 0.84, 64, z_base=0.18, z_curve=0.14)
-    # 2. Inner facial contour (48 pts)
     add_ring(0.0, -0.02, 0.46, 0.66, 48, z_base=0.04, z_curve=0.08)
-    # 3. Left & right eye sockets (28 pts each) + iris rings (10 pts each)
     add_ring(-0.24, -0.22, 0.13, 0.065, 28, z_base=-0.04)
     add_ring(0.24, -0.22, 0.13, 0.065, 28, z_base=-0.04)
     add_ring(-0.24, -0.22, 0.045, 0.045, 10, z_base=-0.06)
     add_ring(0.24, -0.22, 0.045, 0.045, 10, z_base=-0.06)
-    # 4. Left & right eyebrows (16 pts each)
     for side in (-1.0, 1.0):
         for i in range(16):
             t = i / 15.0
@@ -114,18 +127,15 @@ def _build_face_template() -> np.ndarray:
             y = -0.35 - 0.05 * math.sin(t * math.pi)
             z = -0.07 + 0.06 * t
             pts.append([x, y, z])
-    # 5. Nose bridge & nostrils (32 pts)
     for i in range(20):
         t = i / 19.0
         y = -0.22 + t * 0.28
         z = -0.06 - 0.16 * math.sin(t * math.pi * 0.85)
         pts.append([0.0, y, z])
     add_ring(0.0, 0.06, 0.09, 0.05, 12, z_base=-0.16)
-    # 6. Outer & inner mouth ellipse (36 + 20 pts)
     add_ring(0.0, 0.34, 0.21, 0.085, 36, z_base=-0.09, z_curve=0.04)
     add_ring(0.0, 0.34, 0.13, 0.04, 20, z_base=-0.08)
 
-    # 7. Fill remaining points across a smooth facial surface up to 478
     golden_angle = math.pi * (3.0 - math.sqrt(5.0))
     remaining = 478 - len(pts)
     for i in range(remaining):
@@ -137,7 +147,6 @@ def _build_face_template() -> np.ndarray:
         pts.append([x, y, z])
 
     arr = np.array(pts[:478], dtype=np.float64)
-    # Pin landmark #4 (nose tip) at the origin so head-local coords stay centered
     arr[4] = np.array([0.0, 0.0, -0.22])
     arr -= arr[4].copy()
     arr[4] = np.array([0.0, 0.0, 0.0])
@@ -217,10 +226,20 @@ def generate_synthetic_frame(elapsed_sec: float, fps: float = STREAM_FPS) -> Tel
     active_alerts = ["R1_SUSTAINED_DROWSINESS"] if state_idx == 4 else []
     productivity_score = round(82.0 + 10.0 * math.cos(elapsed_sec * 0.15), 2)
 
+    if face_detected and not bool(STREAM_STATE["session_stopped"]):
+        STREAM_STATE["samples"] = int(STREAM_STATE["samples"]) + 1
+        STREAM_STATE["productivity_sum"] = float(STREAM_STATE["productivity_sum"]) + productivity_score
+        if state_idx == 0:
+            STREAM_STATE["focused_samples"] = int(STREAM_STATE["focused_samples"]) + 1
+        if active_alerts:
+            STREAM_STATE["alerts_count"] = int(STREAM_STATE["alerts_count"]) + 1
+
+    active_model = str(STREAM_STATE.get("model", "rf"))
+
     return TelemetryPayload.model_validate(
         {
             "timestamp": time.time(),
-            "model_used": "rf",
+            "model_used": active_model,
             "face_detected": face_detected,
             "raw_state": state_idx,
             "smoothed_state": state_idx,
@@ -241,6 +260,24 @@ def generate_synthetic_frame(elapsed_sec: float, fps: float = STREAM_FPS) -> Tel
     )
 
 
+def _build_session_report() -> dict[str, object]:
+    duration_sec = max(0.0, time.monotonic() - float(STREAM_STATE["session_started_at"]))
+    mins = int(duration_sec // 60)
+    secs = int(duration_sec % 60)
+    samples = int(STREAM_STATE["samples"])
+    avg_prod = float(STREAM_STATE["productivity_sum"]) / samples if samples > 0 else 0.0
+    focus_ratio = float(STREAM_STATE["focused_samples"]) / samples if samples > 0 else 0.0
+    return {
+        "duration": f"{mins:02d}:{secs:02d}",
+        "duration_sec": round(duration_sec, 1),
+        "avg_productivity": round(avg_prod, 2),
+        "focus_ratio": round(focus_ratio, 4),
+        "alerts_count": int(STREAM_STATE["alerts_count"]),
+        "model": str(STREAM_STATE["model"]),
+        "calibrated": bool(STREAM_STATE["calibrated"]),
+    }
+
+
 app = FastAPI(title="AI Productivity Tracker - Mock Telemetry Stream")
 app.add_middleware(
     CORSMiddleware,
@@ -252,9 +289,71 @@ app.add_middleware(
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
+def health() -> dict[str, object]:
     """Health check endpoint."""
-    return {"status": "ok", "mode": "mock_stream"}
+    return {
+        "status": "ok",
+        "mode": "mock_stream",
+        "model": str(STREAM_STATE["model"]),
+        "calibrated": bool(STREAM_STATE["calibrated"]),
+        "calibration_count": int(STREAM_STATE["calibration_count"]),
+    }
+
+
+@app.post("/calibrate")
+def calibrate() -> dict[str, object]:
+    """Mock calibration endpoint."""
+    STREAM_STATE["calibrated"] = True
+    STREAM_STATE["calibration_count"] = int(STREAM_STATE["calibration_count"]) + 1
+    STREAM_STATE["session_started_at"] = time.monotonic()
+    STREAM_STATE["session_stopped"] = False
+    STREAM_STATE["samples"] = 0
+    STREAM_STATE["focused_samples"] = 0
+    STREAM_STATE["productivity_sum"] = 0.0
+    STREAM_STATE["alerts_count"] = 0
+    return {
+        "status": "Calibrated",
+        "calibrated": True,
+        "calibration_count": int(STREAM_STATE["calibration_count"]),
+    }
+
+
+@app.post("/model")
+def switch_model(req: ModelSwitchRequest) -> dict[str, object]:
+    """Mock model toggle endpoint."""
+    requested = req.model.strip().lower()
+    if requested not in ("rf", "xgb"):
+        requested = "rf"
+    STREAM_STATE["model"] = requested
+    return {
+        "status": "ok",
+        "model_used": requested,
+    }
+
+
+@app.get("/session/report")
+def session_report() -> dict[str, object]:
+    """Return mock session summary."""
+    return _build_session_report()
+
+
+@app.post("/session/stop")
+def session_stop() -> dict[str, object]:
+    """Stop mock session and return summary."""
+    STREAM_STATE["session_stopped"] = True
+    return _build_session_report()
+
+
+@app.post("/session/reset")
+def session_reset() -> dict[str, object]:
+    """Reset mock session counters."""
+    STREAM_STATE["session_started_at"] = time.monotonic()
+    STREAM_STATE["session_stopped"] = False
+    STREAM_STATE["samples"] = 0
+    STREAM_STATE["focused_samples"] = 0
+    STREAM_STATE["productivity_sum"] = 0.0
+    STREAM_STATE["alerts_count"] = 0
+    return _build_session_report()
 
 
 @app.websocket("/ws/telemetry")
